@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Genius Lyrics</title>
+  <style>
+    :root { color-scheme: dark; background: #15171a; color: #f4f4f5; font: 16px system-ui, sans-serif; }
+    body { margin: 0; height: 100dvh; display: grid; grid-template-rows: auto minmax(0, 1fr); }
+    header { padding: 12px 0; border-bottom: 1px solid #383b40; }
+    .standalone-header { display: flex; align-items: baseline; justify-content: space-between; gap: 8px 24px;
+      flex-wrap: wrap; width: min(1024px, calc(100% - 2 * clamp(16px, 5vw, 96px))); margin-inline: auto; }
+    h1 { font-size: .875rem; margin: 0; }
+    #connection { color: #b9bdc3; font-size: .8125rem; margin: 0; }
+    .main-view-container { overflow: auto; container-type: inline-size; }
+    .main-view-container__scroll-node-child { min-height: 100%; display: grid; --genius-art-background: #22262b;
+      --encore-text-size-larger-2: clamp(1.5rem, 5vw, 2rem); }
+  </style>
+  <script src="/standalone.js" defer></script>
+  <script src="/genius-lyrics.js" defer></script>
+</head>
+<body>
+  <header><div class="standalone-header"><h1>Genius Lyrics</h1><p id="connection" role="status">Connecting to Spotify...</p></div></header>
+  <main class="main-view-container"><div class="main-view-container__scroll-node-child"></div></main>
+</body>
+</html>

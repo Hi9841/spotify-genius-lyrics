@@ -1,0 +1,9 @@
+/.env
+/.env.*
+/.venv/
+/timing/
+/models/
+/audio/
+__pycache__/
+*.onnx
+*.onnx.data
