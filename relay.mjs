@@ -8,6 +8,7 @@ const standalone = process.argv.includes('--standalone');
 const port = standalone ? 48762 : 48761;
 const base = `http://${host}:${port}`;
 const spotifyOrigin = 'https://xpui.app.spotify.com';
+const genius = 'https://genius.com';
 const mirror = 'https://dumb.artemislena.eu';
 const maxBytes = 2 * 1024 * 1024;
 const playbackKey = standalone && randomBytes(24).toString('hex');
@@ -26,31 +27,60 @@ if (standalone) {
   playback = await createPlaybackBridge();
 }
 
-function upstreamUrl(url) {
+function upstreamTarget(url) {
+  const source = url?.searchParams.get('source');
+  if (source !== null && source !== 'genius') return null;
+  const origin = source === 'genius' ? genius : mirror;
   if (url?.pathname === '/search') {
     const query = url.searchParams.get('q')?.trim();
-    if (query && query.length <= 300) return `${mirror}/search?${new URLSearchParams({ q: query })}`;
+    if (query && query.length <= 300) {
+      const direct = origin === genius;
+      const path = direct ? '/api/search/song' : '/search';
+      return { url: `${origin}${path}?${new URLSearchParams({ q: query })}`, type: direct ? 'application/json' : 'text/html' };
+    }
   }
   if (url?.pathname === '/song') {
     const path = url.searchParams.get('path');
     if (path && path.length <= 300 && /^\/[\p{Letter}\p{Number}._~%'-]+-lyrics$/u.test(path) &&
-      !/%(?:2f|5c|00)/iu.test(path)) return `${mirror}${path}`;
+      !/%(?:2f|5c|00)/iu.test(path)) return { url: `${origin}${path}`, type: 'text/html', directSong: origin === genius };
   }
   return null;
 }
 
-async function readPage(url, signal) {
+function songPage(html) {
+  if (/<div\b[^>]*\bdata-lyrics-container=["']true["']/iu.test(html)) return html;
+  const state = html.match(/\bwindow\.__PRELOADED_STATE__\s*=\s*JSON\.parse\('((?:[^'\\]|\\[\s\S])*)'\)/u);
+  if (!state) return html;
+  const escapes = { n: '\n', r: '\r', t: '\t', b: '\b', f: '\f', v: '\v', 0: '\0' };
+  try {
+    const json = state[1].replace(/\\(x[\da-f]{2}|u[\da-f]{4}|u\{[\da-f]{1,6}\}|\r\n|[\s\S])/giu, (_, escape) => {
+      if (escape.length > 1 && /^[xu]/u.test(escape)) {
+        return String.fromCodePoint(Number.parseInt(escape.slice(1).replace(/[{}]/gu, ''), 16));
+      }
+      if (/^[\r\n\u2028\u2029]+$/u.test(escape)) return '';
+      return escapes[escape] ?? escape;
+    });
+    const lyrics = JSON.parse(json)?.songPage?.lyricsData?.body?.html;
+    if (typeof lyrics === 'string') return `<div id="lyrics">${lyrics.replace(/\r?\n/gu, '')}</div>`;
+  } catch {
+    return html;
+  }
+  return html;
+}
+
+async function readPage({ url, type }, signal) {
   const upstream = await fetch(url, {
-    signal, redirect: 'error', headers: { Accept: 'text/html' },
+    signal, redirect: 'error', cache: 'no-store', headers: { Accept: type, 'Cache-Control': 'no-cache' },
   });
-  if (!upstream.ok || !upstream.headers.get('content-type')?.startsWith('text/html')) {
-    throw new Error('Unexpected response from the mirror.');
+  if (!upstream.ok || !upstream.headers.get('content-type')?.startsWith(type)) {
+    await upstream.body?.cancel();
+    throw new Error('Unexpected response from the lyrics source.');
   }
   let bytes = 0;
   const chunks = [];
   for await (const chunk of Readable.fromWeb(upstream.body)) {
     bytes += chunk.length;
-    if (bytes > maxBytes) throw new Error('The mirror response is too large.');
+    if (bytes > maxBytes) throw new Error('The lyrics response is too large.');
     chunks.push(chunk);
   }
   return Buffer.concat(chunks);
@@ -153,7 +183,7 @@ const server = createServer(async (request, response) => {
     await serveTiming(url, response);
     return;
   }
-  const target = upstreamUrl(url);
+  const target = upstreamTarget(url);
   if (!target) {
     response.writeHead(400).end('Invalid search or song path.');
     return;
@@ -162,10 +192,13 @@ const server = createServer(async (request, response) => {
   const controller = new AbortController();
   response.once('close', () => controller.abort());
   try {
-    const html = await readPage(target, AbortSignal.any([controller.signal, AbortSignal.timeout(9000)]));
-    if (!response.destroyed) response.writeHead(200).end(html);
+    const body = await readPage(target, AbortSignal.any([controller.signal, AbortSignal.timeout(9000)]));
+    if (!response.destroyed) response.writeHead(200, {
+      'Content-Type': `${target.type === 'text/html' ? 'text/plain' : target.type}; charset=utf-8`,
+      'X-Content-Type-Options': 'nosniff',
+    }).end(target.directSong ? songPage(body.toString('utf8')) : body);
   } catch {
-    if (!response.destroyed) response.writeHead(502).end('Cannot read the Genius mirror.');
+    if (!response.destroyed) response.writeHead(502).end('Cannot read the lyrics source.');
   }
 });
 

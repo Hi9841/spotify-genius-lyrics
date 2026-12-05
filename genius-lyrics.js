@@ -28,44 +28,80 @@
     const url = `${relay}/${endpoint}?${new URLSearchParams(params)}`;
     let response;
     try {
-      response = await fetch(url, { signal, credentials: 'omit', redirect: 'error' });
+      response = await fetch(url, { signal, credentials: 'omit', redirect: 'error', cache: 'no-store' });
     } catch {
       throw new Error('Cannot reach the local lyrics relay. Start the relay and try again.');
     }
     if (!response.ok) {
-      throw new Error('The Genius mirror did not respond. Try again or open Genius.');
+      throw new Error('Cannot read the lyrics source. Try again or open Genius.');
     }
-    return parse(await response.text());
+    return response;
+  }
+
+  async function fromSources(load, signal) {
+    try {
+      return { data: await load('genius'), mirror: false };
+    } catch {
+      signal.throwIfAborted();
+      return { data: await load(), mirror: true };
+    }
+  }
+
+  async function searchSongs(query, signal, source) {
+    const response = await request('search', source ? { q: query, source } : { q: query }, signal);
+    if (source) {
+      const { response: results } = await response.json();
+      if (!Array.isArray(results?.sections)) throw new Error('Genius did not return search results.');
+      const section = results.sections.find(({ type }) => type === 'song');
+      if (!section) return [];
+      if (!Array.isArray(section.hits)) throw new Error('Genius did not return search results.');
+      return section.hits.flatMap(({ result }) => result && typeof result.title === 'string' ? [{
+        title: result.title, artist: result.primary_artist_names ?? result.primary_artist?.name, path: result.path,
+      }] : []);
+    }
+    const results = parse(await response.text()).querySelector('#search-results');
+    if (!results) throw new Error('The Genius mirror did not return search results.');
+    return [...results.querySelectorAll('a[id="search-item"]')].map((result) => ({
+      title: result.querySelector('h3')?.textContent,
+      artist: result.querySelector('span')?.textContent,
+      path: result.getAttribute('href'),
+    }));
+  }
+
+  async function readLyrics(path, signal, source) {
+    const response = await request('song', source ? { path, source } : { path }, signal);
+    const page = parse(await response.text());
+    page.querySelectorAll('script, style, noscript, [data-exclude-from-selection="true"]')
+      .forEach((element) => element.remove());
+    const containers = [...page.querySelectorAll('[data-lyrics-container="true"]')];
+    const legacy = page.querySelector('#lyrics');
+    const sections = containers.length ? containers : legacy ? [legacy] : [];
+    const text = sections.map((section) => {
+      section.querySelectorAll('br').forEach((lineBreak) => lineBreak.replaceWith('\n'));
+      return section.textContent.trim();
+    }).filter(Boolean).join('\n\n');
+    if (!text) throw new Error('Cannot read the lyrics page. Try again or open Genius.');
+    return text;
   }
 
   async function getLyrics(track, signal) {
-    const search = await request('search', { q: `${track.artist} ${track.title}` }, signal);
-    const results = search.querySelector('#search-results');
-    if (!results) throw new Error('The Genius mirror did not return search results.');
+    const query = `${track.artist} ${track.title}`;
+    const { data: songs } = await fromSources((source) => searchSongs(query, signal, source), signal);
 
     const title = trackTitle(track.title);
     const artist = normalize(track.artist);
-    const song = [...results.querySelectorAll('a[id="search-item"]')].find((result) => {
-      const resultTitle = result.querySelector('h3')?.textContent;
-      const credits = result.querySelector('span')?.textContent ?? '';
+    const song = songs.find(({ title: resultTitle, artist: credits, path }) => {
+      if (!resultTitle || typeof credits !== 'string' || typeof path !== 'string') return false;
       const primaryArtist = credits.split(/\s+\((?:feat\.?|ft\.?)\s+/iu)[0];
       const matchesArtist = normalize(primaryArtist) === artist ||
         primaryArtist.split(/\s+(?:&|and|x)\s+|,\s+/iu).some((name) => normalize(name) === artist);
-      return resultTitle && trackTitle(resultTitle) === title && matchesArtist &&
-        /^\/[\p{Letter}\p{Number}._~%'-]+-lyrics$/u.test(result.getAttribute('href') ?? '');
+      return trackTitle(resultTitle) === title && matchesArtist && /^\/[\p{Letter}\p{Number}._~%'-]+-lyrics$/u.test(path);
     });
     if (!song) return null;
 
-    const path = song.getAttribute('href');
-    const page = await request('song', { path }, signal);
-    const lyrics = page.querySelector('#lyrics');
-    if (!lyrics) throw new Error('The Genius mirror did not return a lyrics page.');
-
-    lyrics.querySelectorAll('script, style, noscript, [data-exclude-from-selection="true"]')
-      .forEach((element) => element.remove());
-    lyrics.querySelectorAll('br').forEach((lineBreak) => lineBreak.replaceWith('\n'));
-    const text = lyrics.textContent.trim();
-    return text ? { text, url: `${genius}${path}` } : null;
+    const { path } = song;
+    const { data: text, mirror } = await fromSources((source) => readLyrics(path, signal, source), signal);
+    return { text, url: `${genius}${path}`, mirror };
   }
 
   function parseLrc(text) {
@@ -80,38 +116,58 @@
     });
   }
 
-  function matchLines(text, cues) {
-    const lyricKey = (words) => normalize(words.replace(/['\u2019]/gu, ''));
-    const mainKey = (words) => lyricKey(words.replace(/\([^()]*\)/gu, ''));
-    const keys = (words, index) => ({ index, key: lyricKey(words), main: mainKey(words) });
-    const sameLine = (left, right) => left.key === right.key || (!!left.main && left.main === right.main);
-    const geniusLines = lyricRows(text).map(({ words, line }) => keys(words, line)).filter(({ key }) => key);
-    const timeline = cues.filter(({ start, words }) => Number.isFinite(start) && start >= 0 && typeof words === 'string')
-      .sort((left, right) => left.start - right.start);
-    const timedLines = timeline.map(({ words }, index) => keys(words, index)).filter(({ key }) => key);
-    if (!geniusLines.length || !timedLines.length || geniusLines.length > 400 || timedLines.length > 400) return null;
+  function lyricKey(words) {
+    return normalize(words.replace(/['\u2019]/gu, ''));
+  }
 
-    const matches = Array.from({ length: geniusLines.length + 1 }, () => new Uint16Array(timedLines.length + 1));
-    for (let line = geniusLines.length - 1; line >= 0; line--) {
-      for (let cue = timedLines.length - 1; cue >= 0; cue--) {
-        matches[line][cue] = sameLine(geniusLines[line], timedLines[cue]) ? 1 + matches[line + 1][cue + 1] :
-          Math.max(matches[line + 1][cue], matches[line][cue + 1]);
+  function orderedMatches(current, reference, sameLine) {
+    const pairs = new Map();
+    if (current.length > 400 || reference.length > 400) return pairs;
+    const lengths = Array.from({ length: current.length + 1 }, () => new Uint16Array(reference.length + 1));
+    for (let line = current.length - 1; line >= 0; line--) {
+      for (let cue = reference.length - 1; cue >= 0; cue--) {
+        lengths[line][cue] = sameLine(current[line], reference[cue]) ? 1 + lengths[line + 1][cue + 1] :
+          Math.max(lengths[line + 1][cue], lengths[line][cue + 1]);
       }
     }
-    if (matches[0][0] < Math.max(2, geniusLines.length * 0.7, timedLines.length * 0.7)) return null;
-
-    const positions = timeline.map(({ start }) => ({ start, line: -1 }));
     let line = 0;
     let cue = 0;
-    while (line < geniusLines.length && cue < timedLines.length) {
-      if (sameLine(geniusLines[line], timedLines[cue])) {
-        positions[timedLines[cue].index].line = geniusLines[line].index;
+    while (line < current.length && cue < reference.length) {
+      if (sameLine(current[line], reference[cue])) {
+        pairs.set(reference[cue].index, current[line].index);
         line++;
         cue++;
-      } else if (matches[line + 1][cue] >= matches[line][cue + 1]) line++;
+      } else if (lengths[line + 1][cue] >= lengths[line][cue + 1]) line++;
       else cue++;
     }
-    return positions;
+    return pairs;
+  }
+
+  function matchLines(text, cues) {
+    const keys = (words, index) => ({ index, key: lyricKey(words), main: lyricKey(words.replace(/\([^()]*\)/gu, '')) });
+    const timeline = cues.filter(({ start, words }) => Number.isFinite(start) && start >= 0 && typeof words === 'string')
+      .sort((left, right) => left.start - right.start);
+    const current = lyricRows(text).map(({ words, line }) => keys(words, line)).filter(({ key }) => key);
+    const reference = timeline.map(({ words }, index) => keys(words, index)).filter(({ key }) => key);
+    const pairs = orderedMatches(current, reference, (left, right) => left.key === right.key || (!!left.main && left.main === right.main));
+    if (pairs.size < Math.max(2, current.length * 0.7, reference.length * 0.7)) return null;
+    return timeline.map(({ start }, index) => ({ start, line: pairs.get(index) ?? -1 }));
+  }
+
+  async function sha256(text) {
+    const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text)));
+    return Array.from(digest, (byte) => byte.toString(16).padStart(2, '0')).join('');
+  }
+
+  async function remapAudioLines(rows, lineHashes) {
+    if (!Array.isArray(lineHashes) || !lineHashes.length || lineHashes.length > 400 || rows.length > 400) return null;
+    let previous = -1;
+    for (const { index, key } of lineHashes) {
+      if (!Number.isSafeInteger(index) || index <= previous || !/^[a-f0-9]{64}$/u.test(key)) return null;
+      previous = index;
+    }
+    const current = await Promise.all(rows.map(async ({ words, line }) => ({ index: line, key: await sha256(lyricKey(words)) })));
+    return orderedMatches(current, lineHashes, (left, right) => left.key === right.key);
   }
 
   async function getAudioTiming(track, text, signal) {
@@ -122,30 +178,31 @@
         signal: AbortSignal.any([signal, AbortSignal.timeout(1300)]), credentials: 'omit', redirect: 'error',
       });
       if (!response.ok) return null;
-      const { duration, lyricsSha256, positions } = await response.json();
+      const { duration, lyricsSha256, positions, lineHashes } = await response.json();
       if (!Number.isFinite(duration) || Math.abs(duration - track.duration) > 750 ||
         !Array.isArray(positions) || positions.length > 800) return null;
 
-      const rows = new Set(lyricRows(text).map(({ line }) => line));
-      const bytes = new TextEncoder().encode(text.replace(/\r\n/gu, '\n'));
-      const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
-      const hash = Array.from(digest, (byte) => byte.toString(16).padStart(2, '0')).join('');
-      if (hash !== lyricsSha256) return null;
+      const rows = lyricRows(text);
+      const exact = await sha256(text.replace(/\r\n/gu, '\n')) === lyricsSha256;
+      const remapped = exact ? null : await remapAudioLines(rows, lineHashes);
+      if (!exact && !remapped) return null;
+      const originalRows = new Set((exact ? rows.map(({ line }) => line) : lineHashes.map(({ index }) => index)));
 
       let lastStart = -1;
       let lastLine = -1;
       let matched = 0;
+      const aligned = [];
       for (const { start, line } of positions) {
         if (!Number.isInteger(start) || start <= lastStart || start >= track.duration ||
-          (line !== -1 && (!rows.has(line) || line <= lastLine))) return null;
+          (line !== -1 && (!originalRows.has(line) || line <= lastLine))) return null;
         lastStart = start;
-        if (line !== -1) {
-          lastLine = line;
-          matched++;
-        }
+        if (line !== -1) lastLine = line;
+        const currentLine = exact ? line : remapped.get(line) ?? -1;
+        aligned.push({ start, line: currentLine });
+        if (currentLine !== -1) matched++;
       }
-      if (!matched || matched < rows.size * 0.8) return null;
-      return { positions, audio: true, partial: matched < rows.size };
+      if (!matched || matched < Math.max(rows.length, originalRows.size) * 0.8) return null;
+      return { positions: aligned, audio: true, partial: matched < rows.length };
     } catch {
       return null;
     }
@@ -222,11 +279,17 @@
   function savedTiming(track, text) {
     try {
       const saved = JSON.parse(localStorage.getItem(timingKey(track)));
-      if (saved?.text !== text || !Array.isArray(saved.times)) return null;
+      if (typeof saved?.text !== 'string' || !Array.isArray(saved.times)) return null;
       const rows = lyricRows(text);
-      if (!rows.length || saved.times.length !== rows.length || !saved.times.every((time, index) =>
+      const reference = saved.text === text ? rows : lyricRows(saved.text);
+      if (!rows.length || saved.times.length !== reference.length || !saved.times.every((time, index) =>
         Number.isFinite(time) && time >= 0 && (!index || time > saved.times[index - 1]))) return null;
-      return localTiming(rows, saved.times);
+      if (saved.text === text) return localTiming(rows, saved.times);
+      const keys = ({ words, line }) => ({ key: lyricKey(words), index: line });
+      const pairs = orderedMatches(rows.map(keys), reference.map(keys), (left, right) => left.key === right.key);
+      if (pairs.size < Math.max(rows.length, reference.length) * 0.8) return null;
+      return { local: true, partial: pairs.size < rows.length,
+        positions: reference.map(({ line }, index) => ({ start: saved.times[index], line: pairs.get(line) ?? -1 })) };
     } catch {
       return null;
     }
@@ -453,7 +516,6 @@
     }, true);
 
     const panel = createPanel();
-    const cache = new Map();
     let state;
     let frame;
     let playbackScope;
@@ -659,12 +721,13 @@
       const { track, result, loading, error, useSpotify, draft } = state;
       const timing = result?.timing;
       panel.title.textContent = track.title;
-      panel.status.textContent = loading ? 'Loading Genius lyrics...' : error || (!result ? 'No matching lyrics on Genius.' :
+      const status = loading ? 'Loading Genius lyrics...' : error || (!result ? 'No matching lyrics on Genius.' :
         useSpotify ? 'Spotify lyrics' : draft ? 'Set timing for the Genius lyrics.' :
-          timing?.local ? 'Genius lyrics. Timing saved on this device.' :
+          timing?.local ? (timing.partial ? 'Saved timestamps match only some lines.' : 'Genius lyrics. Timing saved on this device.') :
             timing?.audio ? (timing.partial ? 'Timestamps from the recording. Some lines have no reliable timing.' : 'Timestamps from the recording.') :
               timing ? `Genius lyrics. Timing from ${timing.source}.` :
                 state.checkingTiming ? 'Genius lyrics. Checking for timestamps...' : result.timingStatus);
+      panel.status.textContent = result?.mirror && !useSpotify ? `Mirror copy. Genius can have newer lyrics. ${status}` : status;
       panel.source.href = result?.url ?? `${genius}/search?${new URLSearchParams({ q: `${track.artist} ${track.title}` })}`;
       panel.actions.hidden = !!draft;
       panel.editor.element.hidden = !draft;
@@ -677,26 +740,17 @@
       panel.toggle.textContent = result ? (useSpotify ? 'Use Genius lyrics' : 'Use Spotify lyrics') : 'Try again';
     }
 
-    function cacheResult(track, result) {
-      cache.delete(track.uri);
-      if (result.text.length > 32_768) return;
-      if (cache.size >= 32) cache.delete(cache.keys().next().value);
-      cache.set(track.uri, result);
-    }
-
     async function load(track) {
       state?.controller.abort();
       const controller = new AbortController();
-      const cached = cache.get(track.uri);
-      const requestState = { track, controller, useSpotify: false, result: cached && { ...cached }, loading: !cached };
+      const requestState = { track, controller, useSpotify: false, loading: true };
       state = requestState;
       applyPalette();
       void loadCoverColor(requestState);
-      if (!cached || cached.timing) render();
-      if (cached?.timing) return;
+      render();
 
       try {
-        const result = requestState.result ?? await getLyrics(track, controller.signal);
+        const result = await getLyrics(track, controller.signal);
         if (state !== requestState) return;
         state.result = result;
         if (result) {
@@ -710,7 +764,6 @@
             Object.assign(result, timing);
             state.checkingTiming = false;
           }
-          cacheResult(track, result);
         }
       } catch (error) {
         if (state !== requestState) return;
@@ -775,7 +828,6 @@
         return;
       }
       result.timing = localTiming(rows, times);
-      cacheResult(track, result);
       closeEditor();
     });
 

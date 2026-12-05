@@ -3,8 +3,10 @@ import hashlib
 import json
 import re
 import subprocess
+import sys
 import unicodedata
 from pathlib import Path
+from urllib.error import URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
@@ -20,19 +22,43 @@ CONTEXT_SECONDS = 2
 FRAMES_PER_SECOND = 50
 
 
-def get_lyrics(genius_path):
-    params = urlencode({'path': genius_path})
+def read_lyrics(params):
+    params = urlencode(params)
     request = Request(f'http://127.0.0.1:48761/song?{params}', headers={'Origin': 'https://xpui.app.spotify.com'})
     with urlopen(request, timeout=12) as response:
         page = BeautifulSoup(response.read(2 * 1024 * 1024), 'html.parser')
-    lyrics = page.select_one('#lyrics')
-    if lyrics is None:
-        raise ValueError('The Genius page does not contain lyrics.')
-    for tag in lyrics.select('script, style, noscript, [data-exclude-from-selection="true"]'):
+    for tag in page.select('script, style, noscript, [data-exclude-from-selection="true"]'):
         tag.decompose()
-    for tag in lyrics.select('br'):
+    sections = page.select('[data-lyrics-container="true"]') or page.select('#lyrics')[:1]
+    for tag in page.select('br'):
         tag.replace_with('\n')
-    return lyrics.get_text().strip().replace('\r\n', '\n')
+    text = '\n\n'.join(filter(None, (section.get_text().strip() for section in sections)))
+    if not text:
+        raise ValueError('The Genius page does not contain lyrics.')
+    return text.replace('\r\n', '\n').replace('\r', '\n')
+
+
+def get_lyrics(genius_path):
+    try:
+        return read_lyrics({'path': genius_path, 'source': 'genius'})
+    except (URLError, ValueError):
+        text = read_lyrics({'path': genius_path})
+        print('Mirror copy. Genius can have newer lyrics.', file=sys.stderr)
+        return text
+
+
+def lyric_line_hashes(text):
+    hashes = []
+    for index, line in enumerate(text.split('\n')):
+        line = line.strip()
+        if re.fullmatch(r'\[.*\]', line):
+            continue
+        decomposed = unicodedata.normalize('NFKD', line.replace("'", '').replace('\u2019', '')).lower()
+        key = ' '.join(''.join(char if unicodedata.category(char)[0] in 'LN' else ' '
+                               for char in decomposed if unicodedata.category(char)[0] != 'M').split())
+        if key:
+            hashes.append({'index': index, 'key': hashlib.sha256(key.encode('utf-8')).hexdigest()})
+    return hashes
 
 
 def read_audio(path):
@@ -174,7 +200,8 @@ def main():
         vocab = json.loads((args.model_dir / 'vocab.json').read_text(encoding='utf-8'))
         scores = infer(audio, args.model_dir / 'aligner-int8.onnx')
         cues, accepted, total = line_cues(text, vocab, scores, args.report)
-        entry = {'duration': args.duration_ms, 'lyricsSha256': hashlib.sha256(text.encode('utf-8')).hexdigest(), 'positions': cues}
+        entry = {'duration': args.duration_ms, 'lyricsSha256': hashlib.sha256(text.encode('utf-8')).hexdigest(),
+                 'lineHashes': lyric_line_hashes(text), 'positions': cues}
         args.output_dir.mkdir(parents=True, exist_ok=True)
         target = args.output_dir / f'{args.track_id}.json'
         temporary = target.with_suffix('.tmp')

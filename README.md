@@ -57,9 +57,9 @@ The page follows the Spotify track that Windows reports. It uses LRCLIB or times
 
 ## Data and resource use
 
-The local relay listens on `127.0.0.1`. It sends the song title and artist to the third-party Genius mirror at `dumb.artemislena.eu`. For timestamps, Spicetify mode checks local files and Spotify first. Both modes can send the song title, artist, and duration to [LRCLIB](https://lrclib.net/). Neither mode sends your Spotify token to the mirror or LRCLIB.
+The local relay listens on `127.0.0.1`. It requests lyrics from `genius.com` each time you open the panel or change songs. If Genius does not return usable lyrics, the relay can request a copy from `dumb.artemislena.eu`. The panel labels that copy because it can contain older lyrics.
 
-The extension keeps up to 32 songs in memory to avoid repeat Genius requests. The audio alignment script runs only when you start it.
+For timestamps, Spicetify mode checks local files and Spotify first. Both modes can send the song title, artist, and duration to [LRCLIB](https://lrclib.net/). Neither mode sends your Spotify token to Genius, the mirror, or LRCLIB. The audio alignment script runs only when you start it.
 
 ## Generate timestamps from a local audio file
 
@@ -78,7 +78,7 @@ This step is optional and applies only to Spicetify mode. The script compares a 
      --model-dir C:\Models\lyrics-aligner --output-dir .\timing
    ```
 
-4. Keep the generated file in `timing` next to `relay.mjs`. Quit and reopen Spotify to clear any cached timestamps. The extension uses the file only for the same Spotify recording and Genius text.
+4. Keep the generated file in `timing` next to `relay.mjs`. Reopen the lyrics panel to load the file. If Genius changes the lyrics, the extension keeps timestamps only for lines that still match. The file must match the Spotify track and at least 80% of the lyric lines.
 
 ## Remove the extension
 
